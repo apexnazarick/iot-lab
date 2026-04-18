@@ -4,6 +4,7 @@ import sqlite3
 import datetime
 import time
 import os
+from collections import defaultdict
 
 DB = "/home/iotlab/iot-lab/logs/threats.db"
 
@@ -32,34 +33,56 @@ def log_alert(src, dst, attack, severity, count):
 
 def monitor():
     init_db()
-    print("[DETECTOR] Starting IoT threat detector on tun0...")
-    print("[DETECTOR] Monitoring for attacks...\n")
-    
-    packet_counts = {}
-    threshold = 20
+    print("[DETECTOR] IoT Threat Detector started on tun0")
+    print("[DETECTOR] Watching for: CoAP Flood, Replay, Port Scan\n")
+
+    packet_counts = defaultdict(int)
+    payload_seen = defaultdict(int)
+    port_scan = defaultdict(set)
+    threshold_flood = 20
+    threshold_replay = 15
     window = 5
 
     proc = subprocess.Popen(
-        ["sudo", "tcpdump", "-i", "tun0", "-n", "-l", "udp"],
+        ["sudo", "tcpdump", "-i", "tun0", "-n", "-l", "-x", "udp"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
     )
 
     start = time.time()
-    
+
     for line in proc.stdout:
-        match = re.search(r'(\S+)\.\d+ > (\S+)\.\d+', line)
+        # extract src and dst
+        match = re.search(r'IP6 (\S+)\.\d+ > (\S+)\.(\d+)', line)
         if match:
             src = match.group(1)
             dst = match.group(2)
-            packet_counts[src] = packet_counts.get(src, 0) + 1
+            dport = int(match.group(3))
+            packet_counts[src] += 1
+            port_scan[src].add(dport)
+
+        # extract payload for replay detection
+        if re.match(r'\s+0x0000:', line):
+            payload = line.strip()
+            payload_seen[payload] += 1
 
         if time.time() - start >= window:
             for src, count in packet_counts.items():
-                if count >= threshold:
+                if count >= threshold_flood:
                     log_alert(src, "fd00::202:2:2:2", "CoAP_FLOOD", "HIGH", count)
-                else:
+                elif count >= 5:
                     print(f"[NORMAL] {src} → {count} pkts/{window}s")
-            packet_counts = {}
+
+            for payload, count in payload_seen.items():
+                if count >= threshold_replay:
+                    log_alert("fd00::34", "fd00::202:2:2:2", "REPLAY_ATTACK", "MED", count)
+
+            for src, ports in port_scan.items():
+                if len(ports) >= 5:
+                    log_alert(src, "fd00::202:2:2:2", "PORT_SCAN", "MED", len(ports))
+
+            packet_counts.clear()
+            payload_seen.clear()
+            port_scan.clear()
             start = time.time()
 
 if __name__ == "__main__":
