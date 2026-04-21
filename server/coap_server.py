@@ -2,44 +2,74 @@ import asyncio
 import aiocoap
 import aiocoap.resource as resource
 import random
+import hmac
+import hashlib
+import os
 import sys
 sys.path.insert(0, '/home/iotlab/iot-lab/logs')
 from logger import init_db, log_event
 
+# Pre-shared key — same on server and all legitimate clients
+PSK = b'iotlab-secret-key-2026'
+
+# Store active challenges — {client_ip: nonce}
+challenges = {}
+
+def generate_nonce():
+    return os.urandom(16).hex()
+
+def verify_hmac(nonce, token, psk):
+    expected = hmac.new(psk, nonce.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, token)
+
+class AuthResource(resource.Resource):
+    """Step 1 — client requests a challenge nonce"""
+    async def render_get(self, request):
+        src = str(request.remote.hostinfo)
+        nonce = generate_nonce()
+        challenges[src] = nonce
+        print(f"[AUTH] Challenge issued to {src}: {nonce[:8]}...")
+        return aiocoap.Message(payload=nonce.encode())
+
+class SensorResource(resource.Resource):
+    """Step 2 — client sends data with HMAC token"""
+    async def render_put(self, request):
+        src = str(request.remote.hostinfo)
+        payload = request.payload.decode()
+
+        # Parse fields: node=1,seq=5,temp=22.5,token=abc123...
+        fields = dict(f.split('=') for f in payload.split(',') if '=' in f)
+        token = fields.get('token', '')
+        seq = fields.get('seq', '0')
+        nonce = challenges.get(src, '')
+
+        if not nonce:
+            print(f"[AUTH] REJECTED — no challenge for {src}")
+            log_event(src_ip=src, dst_ip="server", msg_type="AUTH_FAIL",
+                     uri="/sensors/data", payload=payload, size=len(payload))
+            return aiocoap.Message(code=aiocoap.UNAUTHORIZED, payload=b"No challenge issued")
+
+        if not verify_hmac(nonce, token, PSK):
+            print(f"[AUTH] REJECTED — invalid HMAC from {src}")
+            log_event(src_ip=src, dst_ip="server", msg_type="AUTH_FAIL",
+                     uri="/sensors/data", payload=payload, size=len(payload))
+            return aiocoap.Message(code=aiocoap.UNAUTHORIZED, payload=b"Auth failed")
+
+        # Valid — clear challenge and accept
+        del challenges[src]
+        print(f"[SERVER] Authenticated {src} → {payload[:40]}")
+        log_event(src_ip=src, dst_ip="server", msg_type="PUT",
+                 uri="/sensors/data", payload=payload, size=len(payload))
+        return aiocoap.Message(code=aiocoap.CHANGED, payload=b"OK")
+
 async def main():
     init_db()
     root = resource.Site()
+    root.add_resource(['auth'], AuthResource())
     root.add_resource(['sensors', 'data'], SensorResource())
-
-    ctx = await aiocoap.Context.create_server_context(
-        root, bind=('192.168.56.33', 5684))
-
-    ctx.client_credentials.load_from_dict({
-        'coaps://192.168.56.33/*': {
-            'dtls': {
-                'psk': b'SuperSecretKey123',
-                'client-identity': b'iotlab'
-            }
-        }
-    })
-
-    print("[SERVER] DTLS CoAP server on 192.168.56.33:5684")
+    print("[SERVER] CoAP server with HMAC auth on 192.168.56.33:5683")
+    await aiocoap.Context.create_server_context(root, bind=('192.168.56.33', 5683))
     await asyncio.get_event_loop().create_future()
-
-class SensorResource(resource.Resource):
-    async def render_put(self, request):
-        payload = request.payload.decode()
-        src = str(request.remote.hostinfo)
-        print(f"[SERVER] {src} -> {payload}")
-        log_event(src_ip=src, dst_ip="192.168.56.33",
-                  msg_type="PUT", uri="/sensors/data",
-                  payload=payload, size=len(payload), dtls=1)
-        return aiocoap.Message(code=aiocoap.CHANGED, payload=b"OK")
-
-    async def render_get(self, request):
-        temp = round(random.uniform(20.0, 25.0), 1)
-        payload = f"temp={temp}".encode()
-        return aiocoap.Message(payload=payload)
 
 if __name__ == "__main__":
     asyncio.run(main())
